@@ -107,7 +107,7 @@ DHS_COVARIATE_NAMES <- c(
   #"dhs_pnc",
   "dhs_literacy",
   "dhs_hh_slum",
-  "dhs_urban_slum",
+  #"dhs_urban_slum",
   #"dhs_facility_delivery",
   #"dhs_child_sex",
   #"dhs_healthcare_barrier",

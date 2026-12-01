@@ -70,7 +70,7 @@ SELECTED_COVARIATES <- c(
   #"cl_env_dhs_pnc",
   "cl_env_dhs_literacy",
   "cl_env_dhs_hh_slum",
-  "cl_env_dhs_urban_slum",
+  #"cl_env_dhs_urban_slum",
   # "cl_env_dhs_facility_delivery",
   # "cl_env_dhs_child_sex",
   # "cl_env_dhs_healthcare_barrier",

@@ -452,16 +452,17 @@ add_grouped_variables <- function(df) {
   # RECODE (Utazi et al. Table A): No ANC/DK -> 0, 1-3 -> 1, 4+ -> 2
   # ------------------------------------------------------------------
   df$anc_visits_number <- {
-    x <- first_nonNA(get_col(df, "m14"))
+    x   <- first_nonNA(get_col(df, "m14"))
+    m2n <- get_col(df, "m2n")                      # 1 = "no one" attended ANC
     x[x %in% c(97, 98, 99)] <- NA
     case_when(
-      is.na(x) ~ 0,    # missing/DK collapsed with no ANC per paper
-      x == 0   ~ 0,
-      x <= 3   ~ 1,
-      x >= 4   ~ 2
+      !is.na(x) & x == 0 ~ 0,
+      !is.na(x) & x <= 3 ~ 1,
+      !is.na(x) & x >= 4 ~ 2,
+      is.na(x) & !is.na(m2n) & m2n == 1 ~ 0,       # genuinely no ANC
+      TRUE ~ NA_real_                              # unknown stays unknown
     )
   }
-  
   # ------------------------------------------------------------------
   # 24. anc_first_visit_timing
   # Months pregnant at the first ANC visit (m13). Country-specific
@@ -1787,7 +1788,7 @@ add_grouped_variables <- function(df) {
     # Overcrowding: > 3 people per sleeping room
     members <- first_nonNA(get_col(df, "hv009"), get_col(df, "hv012"),
                            get_col(df, "v136"))
-    rooms   <- first_nonNA(get_col(df, "hv216"), get_col(df, "v161"))
+    rooms   <- first_nonNA(get_col(df, "hv216"))
     rooms[!is.na(rooms) & rooms == 0] <- 1   # avoid div-by-zero
     crowding_ratio <- members / rooms
     overcrowded <- !is.na(crowding_ratio) & crowding_ratio > 3

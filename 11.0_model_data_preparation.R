@@ -207,6 +207,9 @@ cat("═════════════════════════
 # Return a column as numeric, or all-NA if the survey data lacks it
 get_var <- function(df, name) if (name %in% names(df)) as.numeric(df[[name]]) else rep(NA_real_, nrow(df))
 
+prop_in <- function(x, set) { ok <- !is.na(x); if (!any(ok)) NA_real_ else mean(x[ok] %in% set) }
+
+
 cluster_data <- eligible %>%
   mutate(
     .sba              = get_var(., "skilled_birth_attendance"),
@@ -221,7 +224,7 @@ cluster_data <- eligible %>%
     .delivery         = get_var(., "place_of_delivery"),
     .barriers         = get_var(., "healthcare_barriers"),
     .child_sex         = get_var(., "child_sex"),
-    .wealth_rich       = as.numeric(get_var(., "wealth_index_quintile") >= 3),
+    .wealth_rich       = as.numeric(get_var(., "wealth_index_quintile") >= 1), # 1 = middle, 2 = richer/richest
     .edu_over_primary  = as.numeric(get_var(., "respondent_edu_level") > 1),
     
     
@@ -253,14 +256,13 @@ cluster_data <- eligible %>%
     health_card_n              = sum(!is.na(.health_card)),
     urban_slum_prop           = mean(.urban_slum == 1, na.rm = TRUE),
     urban_slum_n               = sum(!is.na(.urban_slum)),
-    anc_prop                  = mean(.anc_visits %in% c(1, 2), na.rm = TRUE),
+    anc_prop               = prop_in(.anc_visits, c(1, 2)),
     anc_n                      = sum(!is.na(.anc_visits)),
     anc_skilled_provider_prop = mean(.anc_provider == 1, na.rm = TRUE),
     anc_skilled_provider_n     = sum(!is.na(.anc_provider)),
-    literacy_prop              = mean(.literacy %in% c(1, 2), na.rm = TRUE),
+    literacy_prop          = prop_in(.literacy,   c(1, 2)),
     literacy_n                  = sum(!is.na(.literacy)),
-    facility_delivery_prop     = mean(.delivery %in% c(2, 3), na.rm = TRUE),
-    facility_delivery_n         = sum(!is.na(.delivery)),
+    facility_delivery_prop = prop_in(.delivery,   c(2, 3)),    facility_delivery_n         = sum(!is.na(.delivery)),
     healthcare_barrier_prop    = mean(.barriers == 1, na.rm = TRUE),   # 1 = "no problem" = GOOD access
     healthcare_barrier_n        = sum(!is.na(.barriers)),
     child_sex_prop    = mean(.child_sex == 1, na.rm = TRUE),
