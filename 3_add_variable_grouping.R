@@ -10,7 +10,7 @@ library(haven)
 # Load final DHS data
 # ================================
 final_DHS_data <- readRDS(
-  "C:/Users/Ishana/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/all_KR_surveys_with_gps_HR_IR_maps_GC_ACLED.rds"
+  "C:/Users/IshanaAtkinson/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/all_KR_surveys_with_gps_HR_IR_maps_GC_ACLED.rds"
 )
 
 # ================================
@@ -613,7 +613,6 @@ add_grouped_variables <- function(df) {
   # NA = Child not aged 12-23 months or vaccination status unknown
   # ------------------------------------------------------------------
   df$child_vacc_measles <- {
-    age <- df$child_age_months
     h9  <-get_col(df, "h9")
     
     # Country-specific fallbacks for h9
@@ -629,10 +628,8 @@ add_grouped_variables <- function(df) {
     vacc_source[is.na(vacc_source)] <- s1508m1[is.na(vacc_source)]
     vacc_source[is.na(vacc_source)] <- mea2[is.na(vacc_source)]
     
-    in_window <- !is.na(age) & age >= 12 & age <= 23
-    
+
     case_when(
-      !in_window                               ~ NA_real_,
       vacc_source %in% c(8, 9) | is.na(vacc_source) ~ NA_real_,
       vacc_source == 0                         ~ 0,
       vacc_source == 1                         ~ 1,
@@ -1965,14 +1962,14 @@ final_DHS_data_v2 <- purrr::map(final_DHS_data_v2, function(survey) {
 identical(sapply(final_DHS_data, nrow), sapply(final_DHS_data_v2, nrow))
 
 
-# writexl::write_xlsx(head(final_DHS_data_v2[[6]], n=200), "C:/Users/Ishana/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/final_DHS_data_v2_TEST.xlsx")
+# writexl::write_xlsx(head(final_DHS_data_v2[[6]], n=200), "C:/Users/IshanaAtkinson/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/final_DHS_data_v2_TEST.xlsx")
 
 # ================================
 # Save output
 # ================================
 saveRDS(
   final_DHS_data_v2,
-  "C:/Users/Ishana/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/final_DHS_data.rds"
+  "C:/Users/IshanaAtkinson/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/final_DHS_data.rds"
 )
 
 message("Done. All surveys processed and saved.")

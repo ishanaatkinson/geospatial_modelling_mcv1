@@ -258,24 +258,28 @@ eligible <- all_surveys %>%
     !is.na(LONGNUM), LONGNUM != 0
   ) %>%
   mutate(
-    # Binary outcome: MCV1 received (any source)
     mcv1 = as.integer(child_vacc_measles %in% c(1, 2, 3)),
     
-    # Stratum identifier (for the stratum-level random effect)
-    # DHS strata are region × urban/rural (v023 or v022)
+    ## NEW: survey year from DHS's own v007. Defensive fix in case any
+    ## older-phase file coded it as 2 digits instead of 4.
+    survey_year = { yr <- as.numeric(v007); ifelse(yr < 100, yr + 1900, yr) },
+    
     stratum_id = ifelse("v023" %in% names(.) & !is.na(v023),
                         as.character(v023),
                         paste(CountryName, region, urban_rural, sep = "_")),
     
-    # Household identifier (for household-level random effect)
-    hh_id = paste(CountryName, cluster_psu,
+    hh_id = paste(CountryName, survey_year, cluster_psu,
                   ifelse("v002" %in% names(.), v002,
                          ifelse("hhid" %in% names(.), hhid, row_number())),
                   sep = "_"),
     
-    # Cluster identifier (for community-level random effect)
-    cluster_id = paste(CountryName, cluster_psu, sep = "_")
+    ## cluster_id now embeds survey_year - this is what fixes the collision
+    cluster_id = paste(CountryName, survey_year, cluster_psu, sep = "_")
   )
+
+## sanity check before trusting v007 - look at this per country before continuing
+print(eligible %>% group_by(CountryName) %>%
+        summarise(years = paste(sort(unique(survey_year)), collapse = ", ")))
 
 data.table::fwrite(eligible, paste0(base_path, "/Data/DHS_final/model_data_v2.csv"))
 
@@ -417,7 +421,7 @@ cat("  Numeric/continuous:", length(numeric_vars_all), "\n")
 
 # Step A: numeric means per cluster (including mcv1 outcome)
 cluster_numeric <- eligible %>%
-  group_by(cluster_id, CountryName, LATNUM, LONGNUM, stratum_id) %>%
+  group_by(cluster_id, CountryName, LATNUM, LONGNUM, stratum_id, survey_year) %>%
   summarise(
     y          = sum(mcv1, na.rm = TRUE),
     n_children = n(),
@@ -494,7 +498,8 @@ writexl::write_xlsx(cluster_data, paste0(base_path, "/Data/DHS_final/cluster_dat
 
 # Identify all covariate columns we created (excluding outcome/ID cols)
 id_cols <- c("cluster_id", "CountryName", "LATNUM", "LONGNUM",
-             "stratum_id", "y", "n_children", "coverage")
+             "stratum_id", "survey_year", "y", "n_children", "coverage")
+
 all_cluster_covariates <- setdiff(names(cluster_data), id_cols)
 
 cat("\nTotal cluster-level covariate columns:", length(all_cluster_covariates), "\n")

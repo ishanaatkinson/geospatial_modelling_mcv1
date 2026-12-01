@@ -227,3 +227,317 @@ dim(KR_var_summary)
 
 writexl::write_xlsx(KR_var_summary, "C:/Users/Ishana/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/Data/DHS_final/data_availability.xlsx")
 
+
+
+
+
+
+run_type <- "full"
+
+source("~/YEAR 1/PhD/MEASLES PROJECT/CODE/Vaccination coverage/10.0_data_and_functions_for_initial_coverage_analysis.R",
+       local = TRUE)
+
+surveys_df <- cluster_data %>%
+  filter(n_children > 0) %>%
+  group_by(CountryName, SurveyYear) %>%
+  summarise(n_clusters = n(), .groups = "drop") %>%
+  filter(n_clusters >= 50) %>%
+  arrange(CountryName, SurveyYear)
+
+# =========================================================
+# VARIABLE AVAILABILITY + BIVARIATE SCREENING AUDIT
+# =========================================================
+
+library(dplyr)
+library(purrr)
+library(tidyr)
+library(openxlsx)
+
+# ---------------------------------------------------------
+# OUTPUT OBJECTS
+# ---------------------------------------------------------
+
+availability_list <- list()
+bivariate_list   <- list()
+
+# =========================================================
+# LOOP THROUGH SURVEYS
+# =========================================================
+
+for (survey_idx in seq_len(nrow(surveys_df))) {
+  
+  cname       <- surveys_df$CountryName[survey_idx]
+  survey_year <- surveys_df$SurveyYear[survey_idx]
+  
+  survey_key <- paste0(cname, "_", survey_year)
+  
+  cat("\n====================================================\n")
+  cat("Survey:", survey_key, "\n")
+  cat("====================================================\n")
+  
+  # -------------------------------------------------------
+  # SUBSET DATA
+  # -------------------------------------------------------
+  
+  sub <- cluster_data %>%
+    filter(
+      CountryName == cname,
+      SurveyYear == survey_year,
+      n_children > 0
+    )
+  
+  if (nrow(sub) < 50) {
+    cat("Too few clusters — skipping\n")
+    next
+  }
+  
+  # -------------------------------------------------------
+  # VARIABLES TO TEST
+  # -------------------------------------------------------
+  
+  cols_to_remove <- c(
+    "cl_womens_autonomy_has_a_say",
+    "cl_gc_nightlights_composite",
+    "cl_gc_elevation",
+    "cl_travel_time_to_city",
+    "cl_travel_time_to_HC_motor",
+    "cl_travel_time_to_HC_walk",
+    "cl_gc_travel_times"
+  )
+  
+  avail_vars <- cl_vars_model[
+    cl_vars_model %in% names(sub)
+  ]
+  
+  avail_vars <- avail_vars[
+    !(avail_vars %in% cols_to_remove)
+  ]
+  
+  # -------------------------------------------------------
+  # STEP 1: AVAILABILITY (<5% missing)
+  # -------------------------------------------------------
+  
+  miss_pct <- sapply(
+    sub[avail_vars],
+    function(x) mean(is.na(x)) * 100
+  )
+  
+  var_sd <- sapply(
+    sub[avail_vars],
+    function(x) sd(x, na.rm = TRUE)
+  )
+  
+  vars_available <- names(
+    miss_pct[
+      miss_pct < 5 &
+        !is.na(var_sd) &
+        var_sd > 1e-8
+    ]
+  )
+  
+  # -------------------------------------------------------
+  # SAVE AVAILABILITY RESULTS
+  # -------------------------------------------------------
+  
+  availability_df <- tibble(
+    variable = avail_vars,
+    available = ifelse(
+      avail_vars %in% vars_available,
+      "yes",
+      ""
+    )
+  )
+  
+  availability_list[[survey_key]] <- availability_df
+  
+  # -------------------------------------------------------
+  # STEP 2: BIVARIATE SCREENING
+  # -------------------------------------------------------
+  
+  biv <- map_dfr(vars_available, function(v) {
+    
+    x <- sub[[v]]
+    
+    if (all(is.na(x)) || sd(x, na.rm = TRUE) < 1e-10) {
+      
+      return(
+        tibble(
+          variable = v,
+          p_value = NA_real_
+        )
+      )
+    }
+    
+    tryCatch({
+      
+      fit <- glm(
+        cbind(n_vaccinated,
+              n_children - n_vaccinated) ~ x,
+        family = binomial(link = "logit"),
+        data = sub
+      )
+      
+      s <- summary(fit)$coefficients
+      
+      if (nrow(s) < 2) {
+        
+        return(
+          tibble(
+            variable = v,
+            p_value = NA_real_
+          )
+        )
+      }
+      
+      tibble(
+        variable = v,
+        p_value = s[2, 4]
+      )
+      
+    }, error = function(e) {
+      
+      tibble(
+        variable = v,
+        p_value = NA_real_
+      )
+      
+    })
+  })
+  
+  vars_biv_pass <- biv %>%
+    filter(!is.na(p_value), p_value < 0.2) %>%
+    pull(variable)
+  
+  # -------------------------------------------------------
+  # SAVE BIVARIATE RESULTS
+  # -------------------------------------------------------
+  
+  bivariate_df <- tibble(
+    variable = avail_vars,
+    associated = ifelse(
+      avail_vars %in% vars_biv_pass,
+      "yes",
+      ""
+    )
+  )
+  
+  bivariate_list[[survey_key]] <- bivariate_df
+  
+  cat(
+    "Available:",
+    length(vars_available),
+    "| Bivariate p<0.2:",
+    length(vars_biv_pass),
+    "\n"
+  )
+}
+
+# =========================================================
+# COMBINE RESULTS INTO MATRICES
+# =========================================================
+
+availability_wide <- bind_rows(
+  lapply(names(availability_list), function(nm) {
+    availability_list[[nm]] %>%
+      rename(!!nm := available)
+  })
+) %>%
+  group_by(variable) %>%
+  summarise(across(everything(), ~ first(na.omit(.x))),
+            .groups = "drop")
+
+bivariate_wide <- bind_rows(
+  lapply(names(bivariate_list), function(nm) {
+    bivariate_list[[nm]] %>%
+      rename(!!nm := associated)
+  })
+) %>%
+  group_by(variable) %>%
+  summarise(across(everything(), ~ first(na.omit(.x))),
+            .groups = "drop")
+
+# =========================================================
+# EXPORT TO EXCEL
+# =========================================================
+
+wb <- createWorkbook()
+
+# ---------------------------------------------------------
+# SHEET 1: VARIABLE AVAILABILITY
+# ---------------------------------------------------------
+
+addWorksheet(wb, "Availability")
+
+writeData(
+  wb,
+  sheet = "Availability",
+  availability_wide
+)
+
+# ---------------------------------------------------------
+# SHEET 2: BIVARIATE SCREENING
+# ---------------------------------------------------------
+
+addWorksheet(wb, "Bivariate_p_lt_0.2")
+
+writeData(
+  wb,
+  sheet = "Bivariate_p_lt_0.2",
+  bivariate_wide
+)
+
+# ---------------------------------------------------------
+# OPTIONAL FORMATTING
+# ---------------------------------------------------------
+
+header_style <- createStyle(
+  textDecoration = "bold",
+  halign = "center"
+)
+
+tick_style <- createStyle(
+  halign = "center"
+)
+
+for (sheet_name in c("Availability", "Bivariate_p_lt_0.2")) {
+  
+  addStyle(
+    wb,
+    sheet = sheet_name,
+    style = header_style,
+    rows = 1,
+    cols = 1:ncol(availability_wide),
+    gridExpand = TRUE
+  )
+  
+  addStyle(
+    wb,
+    sheet = sheet_name,
+    style = tick_style,
+    rows = 2:(nrow(availability_wide) + 1),
+    cols = 2:ncol(availability_wide),
+    gridExpand = TRUE
+  )
+  
+  setColWidths(
+    wb,
+    sheet = sheet_name,
+    cols = 1:ncol(availability_wide),
+    widths = "auto"
+  )
+}
+
+# ---------------------------------------------------------
+# SAVE WORKBOOK
+# ---------------------------------------------------------
+
+saveWorkbook(
+  wb,
+  file = "C:/Users/Ishana/OneDrive - University College London/Documents/YEAR 1/PhD/MEASLES PROJECT/TABLES/general/survey_variable_screening_summary.xlsx",
+  overwrite = TRUE
+)
+
+cat("\n\nExcel workbook saved:\n")
+cat("survey_variable_screening_summary.xlsx\n")
+
+
