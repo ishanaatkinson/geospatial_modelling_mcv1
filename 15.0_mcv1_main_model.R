@@ -110,7 +110,17 @@ load_mcv1_outcome_data <- function() {
     }
     out[[std_name]] <- raw[[src]]
   }
+  
   out$country <- toupper(out$country)
+  
+  ## survey year parsed from cluster_id ("<ISO>_<Country>_<survey year>_<psu>"), then survey
+  ## round numbered within each country: 1 = earliest survey year, 2 = next, ...
+  cid <- as.character(out$cluster_id)
+  out$survey_year <- suppressWarnings(as.integer(
+    ifelse(grepl("_(19|20)[0-9]{2}_[^_]*$", cid), sub(".*_((19|20)[0-9]{2})_[^_]*$", "\\1", cid), NA_character_)))
+  out$survey_round <- as.integer(ave(out$survey_year, out$country,
+                                     FUN = function(y) match(y, sort(unique(y)))))
+  
   out
 }
 
@@ -167,72 +177,51 @@ extract_covariates_at_clusters <- function(iso3, cluster_df) {
   cluster_df
 }
 
-## ---- 3. Covariate screening: missingness -> bivariate p < 0.2 -> GVIF ---------
-MAX_MISSINGNESS <- 0.2
-BIVARIATE_P_THRESHOLD <- 0.2
-GVIF_THRESHOLD <- 5
 
-# Screening report only: the final covariate set stays fixed (SELECTED_COVARIATES)
-screen_covariates <- function(model_df, candidate_cols) {
-  # Step 1: drop covariates with too much missing data
-  miss_frac <- sapply(candidate_cols, function(cn) mean(is.na(model_df[[cn]])))
-  keep <- names(miss_frac)[miss_frac <= MAX_MISSINGNESS]
-  dropped_missing <- setdiff(candidate_cols, keep)
-  if (length(dropped_missing) > 0) {
-    message("[15.0 screening] dropped for missingness (>", MAX_MISSINGNESS * 100, "%): ",
-            paste(dropped_missing, collapse = ", "))
-  }
-  
-  ## Step 2: bivariate screening - a binomial GLM on the cluster counts, one
-  ## covariate at a time, following Utazi et al. 2022 (PLOS Glob Public Health,
-  ## S1 Text: simple binary logistic regression models)
-  bivariate_results <- list()
-  keep_biv <- c()
-  for (cn in keep) {
-    d <- data.frame(n_vacc = model_df$n_vacc, n_total = model_df$n_total, x = model_df[[cn]])
+## ---- 3. Crude (bivariate) odds ratios and collinearity tables ------------------
+## Bivariate binomial GLM, one covariate at a time, on the STANDARDISED covariates
+## (the same scale as the multivariable models, so ORs are per 1 SD).
+bivariate_glm_table <- function(model_df, model_df_z, cols) {
+  rows <- lapply(cols, function(cn) {
+    d <- data.frame(n_vacc = model_df_z$n_vacc, n_total = model_df_z$n_total, x = model_df_z[[cn]])
     d <- d[complete.cases(d), ]
-    if (nrow(d) < 10 || sd(d$x, na.rm = TRUE) == 0) next
-    fit_biv <- tryCatch(glm(cbind(n_vacc, n_total - n_vacc) ~ x, data = d, family = binomial()),
-                        error = function(e) NULL)
-    if (is.null(fit_biv)) next
-    co <- tryCatch(summary(fit_biv)$coefficients, error = function(e) NULL)
-    if (is.null(co) || !"x" %in% rownames(co)) next
-    b <- co["x", "Estimate"]; se <- co["x", "Std. Error"]; p_val <- co["x", "Pr(>|z|)"]
-    
-    bivariate_results[[cn]] <- data.frame(
-      covariate = cn, n_clusters = nrow(d), beta = b, se = se, p_value = p_val,
-      crude_or = exp(b), ci_low = exp(b - 1.96 * se), ci_high = exp(b + 1.96 * se)
-    )
-    if (!is.na(p_val) && p_val < BIVARIATE_P_THRESHOLD) keep_biv <- c(keep_biv, cn)
-  }
-  dropped_biv <- setdiff(keep, keep_biv)
-  if (length(dropped_biv) > 0) {
-    message("[15.0 screening] dropped for bivariate p >= ", BIVARIATE_P_THRESHOLD, ": ",
-            paste(dropped_biv, collapse = ", "))
-  }
-  bivariate_table <- bind_rows(bivariate_results)
-  
-  ## Step 3: multicollinearity - repeatedly drop the covariate with the highest GVIF
-  current <- keep_biv
-  repeat {
-    if (length(current) < 2) break
-    d <- model_df[, c("n_vacc", "n_total", current)]
-    d <- d[complete.cases(d), ]
-    d$emp_logit <- logit((d$n_vacc + 0.5) / (d$n_total + 1))
-    f <- as.formula(paste("emp_logit ~", paste(current, collapse = " + ")))
-    fit_lm <- tryCatch(lm(f, data = d), error = function(e) NULL)
-    if (is.null(fit_lm)) break
-    vifs <- tryCatch(car::vif(fit_lm), error = function(e) NULL)
-    if (is.null(vifs)) break
-    vif_vals <- if (is.matrix(vifs)) vifs[, "GVIF^(1/(2*Df))"]^2 else vifs
-    worst <- names(vif_vals)[which.max(vif_vals)]
-    if (max(vif_vals) <= GVIF_THRESHOLD) break
-    message("[15.0 screening] dropping '", worst, "' for GVIF = ", round(max(vif_vals), 2))
-    current <- setdiff(current, worst)
-  }
-  
-  list(final_covariates = current, bivariate_table = bivariate_table)
+    if (nrow(d) < 10 || sd(d$x) == 0) return(NULL)
+    fit <- tryCatch(glm(cbind(n_vacc, n_total - n_vacc) ~ x, data = d, family = binomial()),
+                    error = function(e) NULL)
+    if (is.null(fit)) return(NULL)
+    co <- summary(fit)$coefficients["x", ]
+    data.frame(covariate = cn, n_clusters = nrow(d),
+               beta = unname(co["Estimate"]), se = unname(co["Std. Error"]), p_value = unname(co["Pr(>|z|)"]),
+               crude_or = exp(unname(co["Estimate"])),
+               ci_low   = exp(unname(co["Estimate"]) - 1.96 * unname(co["Std. Error"])),
+               ci_high  = exp(unname(co["Estimate"]) + 1.96 * unname(co["Std. Error"])),
+               sd_raw   = sd(model_df[[cn]], na.rm = TRUE))
+  })
+  dplyr::bind_rows(rows)
 }
+
+## Collinearity between the covariates, on the fitting clusters: full correlation
+## matrix, every pair ranked by |r|, and a VIF per covariate.
+collinearity_tables <- function(model_df_z, cols, r_threshold = 0.7, vif_threshold = 5) {
+  X <- as.data.frame(model_df_z[, cols, drop = FALSE])
+  X <- X[complete.cases(X), , drop = FALSE]
+  cm <- cor(X)
+  corr_matrix <- tibble::rownames_to_column(as.data.frame(round(cm, 3)), "covariate")
+  ut <- which(upper.tri(cm), arr.ind = TRUE)
+  pairs <- data.frame(covariate_1 = rownames(cm)[ut[, 1]], covariate_2 = colnames(cm)[ut[, 2]],
+                      r = round(cm[ut], 3))
+  pairs <- pairs[order(-abs(pairs$r)), ]
+  pairs$above_threshold <- abs(pairs$r) >= r_threshold
+  v <- car::vif(lm(y ~ ., data = data.frame(y = seq_len(nrow(X)), X)))   # VIF depends on the predictors only
+  vif_tab <- data.frame(covariate = names(v), vif = round(as.numeric(v), 2),
+                        tolerance = round(1 / as.numeric(v), 3),
+                        above_threshold = as.numeric(v) > vif_threshold)
+  vif_tab <- vif_tab[order(-vif_tab$vif), ]
+  list(correlation = corr_matrix, pairs = pairs, vif = vif_tab)
+}
+
+
+
 ## ---- 4. Shared spatial-temporal objects (mesh, SPDE, AR1 group index, nugget) -
 ## Built once per country and reused by Models 2-5
 build_spatial_objects <- function(model_df, iso3) {
@@ -302,6 +291,43 @@ fit_model_glm <- function(model_df, model_df_z, final_cols) {
        r2 = r2, auc = auc)
 }
 
+## ---- 5a2. Model 1b: Model 3 + survey-round random effect ----------------------
+## Binomial, standardised covariates (OR per 1 SD), AR(1) spatio-temporal SPDE field and the
+## cluster x birth-year nugget (exactly as Model 3), plus an iid survey-round random effect.
+fit_model_glm_survey <- function(model_df, model_df_z, spobj, final_cols) {
+  if (!"survey_round" %in% names(model_df) || anyNA(model_df$survey_round))
+    stop("survey_round is missing/NA for some clusters - check the cluster_id format")
+  survey_idx <- as.integer(factor(model_df$survey_round))
+  use_re <- length(unique(survey_idx)) >= 2
+  if (!use_re) message("[15.0] only one survey round - survey-round random effect omitted (model = Model 3)")
+  covariate_data <- as.list(model_df_z[, final_cols, drop = FALSE])
+  stack_est <- INLA::inla.stack(
+    data = list(n_vacc = model_df$n_vacc, n_total = model_df$n_total),
+    A = list(spobj$A, 1, 1),
+    effects = list(spobj$field_index,
+                   intercept = rep(1, nrow(model_df)),
+                   c(list(cluster_iid = spobj$cluster_iid_idx),
+                     if (use_re) list(survey_round_id = survey_idx), covariate_data)),
+    tag = "est"
+  )
+  stack_data <- INLA::inla.stack.data(stack_est)
+  spde <- spobj$spde    # must be in scope for the field term
+  rhs_terms <- c(final_cols, random_effect_terms(spobj),
+                 if (use_re) "f(survey_round_id, model = \"iid\", hyper = iid_hyper_pc)")
+  formula <- as.formula(paste("n_vacc ~ 0 + intercept +", paste(rhs_terms, collapse = " + ")))
+  fit <- INLA::inla(
+    formula, data = stack_data, family = "binomial", Ntrials = stack_data$n_total,
+    control.predictor = list(A = INLA::inla.stack.A(stack_est), compute = TRUE, link = 1),
+    control.compute = list(config = TRUE, dic = TRUE, waic = TRUE, cpo = TRUE),
+    control.fixed = list(mean = 0, prec = 1/1000, mean.intercept = 0, prec.intercept = 1/1000),
+    control.inla = list(int.strategy = "eb")
+  )
+  idx_est <- INLA::inla.stack.index(stack_est, tag = "est")$data
+  fx <- fit$summary.fixed[final_cols, , drop = FALSE]
+  or_table <- data.frame(covariate = rownames(fx), odds_ratio = exp(fx$mean),
+                         ci_low = exp(fx$`0.025quant`), ci_high = exp(fx$`0.975quant`))   # 95% credible interval
+  list(fit = fit, idx_est = idx_est, or_table = or_table)
+}
 ## ---- 5b. Model 2: spatial-temporal model, no covariates -------------------------
 ## Benchmark for how much the spatial-temporal structure explains on its own
 fit_model_st_nocov <- function(model_df, spobj) {
@@ -426,11 +452,7 @@ fit_country_model <- function(iso3) {
   
   model_df <- cluster_df[complete.cases(cluster_df[, final_cols]), ]
   
-  ## Bivariate GLM screening report (Utazi 2022 method). Reporting only - it does
-  ## not change final_cols.
-  screening <- screen_covariates(model_df, final_cols)
-  write_csv(screening$bivariate_table, file.path(out_dir, "mcv1_bivariate_glm.csv"))
-  
+
   
   
   n_dropped <- nrow(cluster_df) - nrow(model_df)
@@ -452,6 +474,26 @@ fit_country_model <- function(iso3) {
   ## sanity check: each column should have mean ~0 and sd ~1
   print(round(sapply(model_df_z[, final_cols], function(x) c(mean = mean(x), sd = sd(x))), 3))
   
+  ## ---- crude ORs (standardised) and collinearity tables --------------------------
+  tryCatch({
+    write_csv(bivariate_glm_table(model_df, model_df_z, final_cols), file.path(out_dir, "mcv1_bivariate_glm.csv"))
+    coll <- collinearity_tables(model_df_z, final_cols)
+    write_csv(coll$correlation, file.path(out_dir, "mcv1_covariate_correlation_matrix.csv"))
+    write_csv(coll$pairs,       file.path(out_dir, "mcv1_covariate_correlation_pairs.csv"))
+    write_csv(coll$vif,         file.path(out_dir, "mcv1_covariate_vif.csv"))
+    print(coll$vif)
+  }, error = function(e) warning("[15.0] ", iso3, " crude/collinearity tables FAILED: ", conditionMessage(e)))
+  
+  
+  message("[15.0] ", iso3, ": survey rounds (round=year): ",
+          paste(sprintf("%s=%s", sort(unique(model_df$survey_round)),
+                        tapply(model_df$survey_year, model_df$survey_round, function(y) y[1])[as.character(sort(unique(model_df$survey_round)))]),
+                collapse = ", "))
+  
+  
+  
+  
+  
   ## ---- shared spatial-temporal objects (Models 2-5) --------------------------
   spobj <- build_spatial_objects(model_df, iso3)
   
@@ -472,6 +514,22 @@ fit_country_model <- function(iso3) {
       pseudo_r2_mcfadden = m1$pseudo_r2_mcfadden, r2 = m1$r2, auc = m1$auc,
       mode_status = NA_integer_)
   }
+  
+  ## ---- Model 3b: Model 3 + survey-round random effect --------------------------
+  message("[15.0] ", iso3, ": fitting Model 3b (covariates + spatial field + AR(1) + survey round)...")
+  m3b <- tryCatch(fit_model_glm_survey(model_df, model_df_z, spobj, final_cols),
+                  error = function(e) { warning("[15.0] ", iso3, " Model 3b FAILED: ", conditionMessage(e)); NULL })
+  if (!is.null(m3b)) {
+    saveRDS(m3b$fit, file.path(out_dir, "model3b_full_survey_re_fit.rds"))
+    write_csv(m3b$or_table, file.path(out_dir, "model3b_full_survey_re_odds_ratios.csv"))
+    met3b <- inla_fit_metrics(m3b$fit, m3b$idx_est, observed_prop)
+    comparison_rows$model3b_survey <- tibble(
+      model = "3b_full_survey_re", family = "binomial",
+      dic = met3b$dic, waic = met3b$waic, aic = NA_real_,
+      pseudo_r2_mcfadden = NA_real_, r2 = met3b$r2, auc = met3b$auc,
+      mode_status = met3b$mode_status)
+  }
+  
   
   ## ---- Model 2: spatial-temporal, no covariates ------------------------------
   message("[15.0] ", iso3, ": fitting Model 2 (spatial-temporal, no covariates)...")
@@ -532,7 +590,20 @@ fit_country_model <- function(iso3) {
       m3$fit$summary.hyperpar %>% as.data.frame() %>% rownames_to_column("parameter")
     ) %>% select(parameter, mean, sd, `0.025quant`, `0.975quant`)
     write_csv(param_table, file.path(out_dir, "mcv1_parameter_estimates.csv"))
-  }
+  
+    
+    ## Model 3 odds ratios (per 1 SD, 95% credible interval): adjusted for the other
+    ## covariates, the spatial field and the AR(1) temporal structure
+    fx3 <- m3$fit$summary.fixed[final_cols, , drop = FALSE]
+    write_csv(data.frame(covariate = rownames(fx3),
+                         odds_ratio = exp(fx3$mean),
+                         ci_low     = exp(fx3$`0.025quant`),
+                         ci_high    = exp(fx3$`0.975quant`)),
+              file.path(out_dir, "model3_full_binomial_odds_ratios.csv"))
+    
+    
+    
+    }
   
   ## ---- Model 4: beta-binomial -------------------------------------------------
   message("[15.0] ", iso3, ": fitting Model 4 (beta-binomial)...")
@@ -590,7 +661,9 @@ write_csv(all_comparisons_df, file.path(PATHS$model_output_root, "mcv1_model_com
 
 message("\n[15.0 done] Five candidate models fitted and compared for every country.",
         "\nPer-country outputs -> ", PATHS$model_output_root, "/<ISO3>/:",
-        "\n  model1_glm_fit.rds, model1_glm_odds_ratios.csv",
+        "\n  model1_glm_fit.rds",
+        "\n  model1_glm_odds_ratios.csv, model3_full_binomial_odds_ratios.csv, model3b_full_survey_re_odds_ratios.csv",
+        "\n  mcv1_bivariate_glm.csv, mcv1_covariate_correlation_*.csv, mcv1_covariate_vif.csv",
         "\n  model2_spatiotemporal_nocov_fit.rds",
         "\n  mcv1_model_fit.rds                  (Model 3 - full model; SAME name as before, so",
         "                                          15.1/16.0/17.0 keep working unchanged)",
